@@ -7,9 +7,14 @@
 #
 
 # vim:noet:
-# The official Canonical Ubuntu Focal image is ideal from a security perspective,
-# especially for the enterprises that we, the RabbitMQ team, have to deal with
-FROM ubuntu:24.04 AS build-base
+# basewarden fork: every stage builds FROM an image basewarden builds locally
+# (the work tags of the catalogue's debian and golang bases), so this
+# Dockerfile never pulls a public registry image. The ARG defaults are what
+# `docker build` and compose use; basewarden passes them from its catalogue.
+ARG DEBIAN_BASE=basewarden-debian:basewarden
+ARG GOLANG_BASE=basewarden-golang:basewarden
+
+FROM ${DEBIAN_BASE} AS build-base
 
 ARG BUILDKIT_SBOM_SCAN_STAGE=true
 
@@ -19,8 +24,19 @@ RUN set -eux; \
 		build-essential \
 		ca-certificates \
 		gnupg \
-		libncurses5-dev \
+		libncurses-dev \
 		wget
+
+# gosu is the step-down helper the entrypoint uses. Build it from source on the
+# catalogue's Go base so it ships a current Go stdlib: the old distro package
+# carried Go 1.25.0 with 34 fixable Critical/High CVEs, and Debian has no gosu
+# package at all. tianon/gosu's tags have no "v" prefix, so this pins the exact
+# commit tag 1.19 points at (module version v0.0.0-20250923190938-6456aaa0f3c8).
+FROM ${GOLANG_BASE} AS gosu-build
+
+ARG BUILDKIT_SBOM_SCAN_STAGE=true
+
+RUN CGO_ENABLED=0 go install github.com/tianon/gosu@v0.0.0-20250923190938-6456aaa0f3c8
 
 FROM build-base AS openssl-builder
 
@@ -50,7 +66,7 @@ ENV OPENSSL_INSTALL_PATH_PREFIX=/opt/openssl
 # https://erlang.org/doc/installation_guide/INSTALL.html
 # dpkg-dev: Required to set up host & build type when compiling Erlang/OTP
 # gnupg: Required to verify OpenSSL artefacts
-# libncurses5-dev: Required for Erlang/OTP new shell & observer_cli - https://github.com/zhongwencool/observer_cli
+# libncurses-dev: Required for Erlang/OTP new shell & observer_cli - https://github.com/zhongwencool/observer_cli
 RUN set -eux; \
 	OPENSSL_SOURCE_URL="https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"; \
 	OPENSSL_PATH="/usr/local/src/openssl-$OPENSSL_VERSION"; \
@@ -196,13 +212,15 @@ ENV PATH=$ERLANG_INSTALL_PATH_PREFIX/bin:$PATH
 RUN find $ERLANG_INSTALL_PATH_PREFIX -type f -name 'crypto.so' -exec ldd {} \; | awk '/libcrypto\.so/ { if (!index($3,ENVIRON["OPENSSL_INSTALL_PATH_PREFIX"])) exit 1 }'
 RUN erl -noshell -eval 'ok = crypto:start(), ok = io:format("~p~n~n~p~n~n", [crypto:supports(), ssl:versions()]), init:stop().'
 
-FROM ubuntu:24.04
+FROM ${DEBIAN_BASE}
 
 # OPENSSL/ERLANG_INSTALL_PATH_PREFIX are defined in a different stage, so define them again
 ENV ERLANG_INSTALL_PATH_PREFIX=/opt/erlang
 ENV OPENSSL_INSTALL_PATH_PREFIX=/opt/openssl
 COPY --from=erlang-builder $ERLANG_INSTALL_PATH_PREFIX $ERLANG_INSTALL_PATH_PREFIX
 COPY --from=openssl-builder $OPENSSL_INSTALL_PATH_PREFIX $OPENSSL_INSTALL_PATH_PREFIX
+# step down from root without a distro package; built in the gosu-build stage
+COPY --from=gosu-build /go/bin/gosu /usr/sbin/gosu
 
 ENV PATH=$ERLANG_INSTALL_PATH_PREFIX/bin:$OPENSSL_INSTALL_PATH_PREFIX/bin:$PATH
 
@@ -247,12 +265,10 @@ RUN set -eux; \
 	apt-get update; \
 	apt-get install --yes --no-install-recommends \
 		ca-certificates \
-# grab gosu for easy step-down from root
-		gosu \
 # Bring in tzdata so users could set the timezones through the environment
 		tzdata \
 	; \
-# verify that the "gosu" binary works
+# verify that the "gosu" binary copied from the gosu-build stage works
 	gosu nobody true; \
 	\
 	savedAptMark="$(apt-mark showmanual)"; \
@@ -311,7 +327,6 @@ VOLUME $RABBITMQ_DATA_DIR
 
 # warning: the VM is running with native name encoding of latin1 which may cause Elixir to malfunction as it expects utf8. Please ensure your locale is set to UTF-8 (which can be verified by running "locale" in your shell)
 # Setting all environment variables that control language preferences, behaviour differs - https://www.gnu.org/software/gettext/manual/html_node/The-LANGUAGE-variable.html#The-LANGUAGE-variable
-# https://docs.docker.com/samples/library/ubuntu/#locales
 ENV LANG=C.UTF-8 LANGUAGE=C.UTF-8 LC_ALL=C.UTF-8
 
 # the rabbitmq-server startup script uses RUNNING_UNDER_SYSTEMD to determine if the erl command
